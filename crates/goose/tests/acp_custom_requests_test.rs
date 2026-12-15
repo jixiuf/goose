@@ -1021,23 +1021,45 @@ fn test_second_client_receives_live_session_updates() {
         assert_eq!(output.text, "2");
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut live_user = String::new();
         let mut live_text = String::new();
-        while tokio::time::Instant::now() < deadline && !live_text.contains('2') {
+        while tokio::time::Instant::now() < deadline
+            && (live_user.is_empty() || !live_text.contains('2'))
+        {
             for notification in watcher.take_session_notifications() {
                 if notification.session_id.0.as_ref() != id {
                     continue;
                 }
-                if let SessionUpdate::AgentMessageChunk(chunk) = notification.update {
-                    if let ContentBlock::Text(text) = chunk.content {
-                        live_text.push_str(&text.text);
+                match notification.update {
+                    SessionUpdate::UserMessageChunk(chunk) => {
+                        if let ContentBlock::Text(text) = chunk.content {
+                            live_user.push_str(&text.text);
+                        }
                     }
+                    SessionUpdate::AgentMessageChunk(chunk) => {
+                        if let ContentBlock::Text(text) = chunk.content {
+                            live_text.push_str(&text.text);
+                        }
+                    }
+                    _ => {}
                 }
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(
+            live_user.contains("what is 1+1"),
+            "watcher connection did not receive the live user prompt, got: {live_user:?}"
+        );
+        assert!(
             live_text.contains('2'),
             "watcher connection did not receive the live assistant message, got: {live_text:?}"
+        );
+        let origin_updates = session.session_updates();
+        assert!(
+            origin_updates
+                .iter()
+                .all(|update| !matches!(update, SessionUpdate::UserMessageChunk(_))),
+            "the originating connection must not get its prompt echoed back"
         );
     });
 }

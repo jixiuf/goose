@@ -1132,6 +1132,37 @@ impl AcpConnection {
         );
     }
 
+    /// Fan a newly submitted user prompt out to the other connections
+    /// observing the session.  The originating client already has its prompt,
+    /// so it does not receive these chunks.
+    fn broadcast_user_message_chunks(&self, session_id: &SessionId, message: &Message) {
+        for content_item in &message.content {
+            let block = match content_item {
+                MessageContent::Text(text) => {
+                    ContentBlock::Text(TextContent::new(text.text.clone()))
+                }
+                MessageContent::Image(image) => ContentBlock::Image(ImageContent::new(
+                    image.data.clone(),
+                    image.mime_type.clone(),
+                )),
+                MessageContent::Error(error) => {
+                    ContentBlock::Text(TextContent::new(error.message.clone()))
+                }
+                _ => continue,
+            };
+            let chunk = content_chunk_for_message(message, block);
+            let notification = SessionNotification::new(
+                session_id.clone(),
+                SessionUpdate::UserMessageChunk(chunk),
+            );
+            self.session_hub.broadcast_standard(
+                session_id.0.as_ref(),
+                self.connection_id,
+                &notification,
+            );
+        }
+    }
+
     /// Send a standard session notification to CX and fan it out to other
     /// connections observing the session.
     fn send_session_notification(
@@ -2390,6 +2421,7 @@ impl AcpConnection {
         }
 
         let user_message = Self::convert_acp_prompt_to_message(&args.prompt);
+        self.broadcast_user_message_chunks(&args.session_id, &user_message);
         // Without a valid client traceparent, start a new trace instead of adopting the
         // ambient span, which every prompt on the connection shares. The client's trace
         // context must stay attached while the turn's spans and tool calls are polled.
