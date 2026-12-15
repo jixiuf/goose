@@ -234,7 +234,7 @@ impl AcpConnection {
         run_id: String,
     ) -> String {
         let acp_session_id = SessionId::new(session_id.clone());
-        let _ = Self::send_active_run_update(&cx, &acp_session_id, Some(&run_id));
+        let _ = self.send_active_run_update(&cx, &acp_session_id, Some(&run_id));
 
         let session_config = SessionConfig {
             id: session_id.clone(),
@@ -255,7 +255,7 @@ impl AcpConnection {
             Ok(stream) => stream,
             Err(_) => {
                 self.clear_active_run(&session_id, &run_id).await;
-                let _ = Self::send_active_run_update(&cx, &acp_session_id, None);
+                let _ = self.send_active_run_update(&cx, &acp_session_id, None);
                 return "Goose couldn't start the task.".into();
             }
         };
@@ -327,30 +327,37 @@ impl AcpConnection {
                     if let Some(update) =
                         tool_notifications::tool_notification_update(request_id, notification)
                     {
-                        let _ = ToolCallNotifier::new(&cx, &acp_session_id).send_update(update);
+                        let _ = ToolCallNotifier::broadcast(
+                            &cx,
+                            &acp_session_id,
+                            Arc::clone(&self.session_hub),
+                            self.connection_id,
+                        )
+                        .send_update(update);
                     }
                 }
                 Ok(crate::agents::AgentEvent::MessageUsage { message_id, usage }) => {
-                    if self.supports_goose_custom_notifications() {
-                        let _ = cx.send_notification(GooseSessionNotification {
+                    let _ = self.send_goose_notification(
+                        &cx,
+                        GooseSessionNotification {
                             session_id: session_id.clone(),
                             update: GooseSessionUpdate::MessageUsage(message_usage_update(
                                 message_id, &usage,
                             )),
-                        });
-                    }
+                        },
+                    );
                 }
                 Ok(_) => {}
                 Err(_) => {
                     self.clear_active_run(&session_id, &run_id).await;
-                    let _ = Self::send_active_run_update(&cx, &acp_session_id, None);
+                    let _ = self.send_active_run_update(&cx, &acp_session_id, None);
                     return "The task failed before it could complete.".into();
                 }
             }
         }
 
         self.clear_active_run(&session_id, &run_id).await;
-        let _ = Self::send_active_run_update(&cx, &acp_session_id, None);
+        let _ = self.send_active_run_update(&cx, &acp_session_id, None);
         if cancel_token.is_cancelled() {
             return "The task was cancelled.".into();
         }

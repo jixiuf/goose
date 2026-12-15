@@ -4,8 +4,8 @@
 mod common_tests;
 
 use agent_client_protocol::schema::v1::{
-    CancelNotification, ContentBlock, McpServer, McpServerHttp, PromptRequest, PromptResponse,
-    SessionUpdate, StopReason, TextContent,
+    CancelNotification, ContentBlock, LoadSessionRequest, McpServer, McpServerHttp, PromptRequest,
+    PromptResponse, SessionUpdate, StopReason, TextContent,
 };
 use common_tests::fixtures::server::AcpServerConnection;
 use common_tests::fixtures::{
@@ -977,6 +977,68 @@ fn test_second_client_sees_the_active_run_in_session_info() {
 
         // Its completion clears on the watcher's connection too.
         wait_for_session_info_cleared(watcher.cx(), &session_id).await;
+    });
+}
+
+/// A second client that loaded the same session receives the starter's live
+/// assistant chunks on its own ACP connection.
+#[test]
+#[serial]
+fn test_second_client_receives_live_session_updates() {
+    write_acp_global_config(DEFAULT_ACP_TEST_CONFIG);
+    run_test(async move {
+        let openai = OpenAiFixture::new(
+            vec![(
+                "what is 1+1".to_string(),
+                include_str!("acp_test_data/openai_basic.txt"),
+            )],
+            Arc::new(IgnoreSessionId),
+        )
+        .await;
+        let (mut starter, watcher) =
+            AcpServerConnection::new_pair(TestConnectionConfig::default(), openai).await;
+
+        let SessionData { mut session, .. } = starter.new_session().await.unwrap();
+        let session_id = session.session_id().clone();
+        let id = session_id.0.to_string();
+
+        watcher
+            .cx()
+            .send_request(LoadSessionRequest::new(
+                session_id.clone(),
+                session.work_dir(),
+            ))
+            .block_task()
+            .await
+            .unwrap();
+        // Discard the load replay so only live updates remain.
+        let _ = watcher.take_session_notifications();
+
+        let output = session
+            .prompt("what is 1+1", PermissionDecision::Cancel)
+            .await
+            .unwrap();
+        assert_eq!(output.text, "2");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut live_text = String::new();
+        while tokio::time::Instant::now() < deadline && !live_text.contains('2') {
+            for notification in watcher.take_session_notifications() {
+                if notification.session_id.0.as_ref() != id {
+                    continue;
+                }
+                if let SessionUpdate::AgentMessageChunk(chunk) = notification.update {
+                    if let ContentBlock::Text(text) = chunk.content {
+                        live_text.push_str(&text.text);
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            live_text.contains('2'),
+            "watcher connection did not receive the live assistant message, got: {live_text:?}"
+        );
     });
 }
 

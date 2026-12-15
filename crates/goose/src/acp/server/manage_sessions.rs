@@ -103,6 +103,7 @@ impl AcpConnection {
             .await
             .internal_err()?;
         self.services.release_session(&session_id).await;
+        self.session_hub.remove_session(&session_id);
         Ok(DeleteSessionResponse::new())
     }
 

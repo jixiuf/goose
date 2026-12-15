@@ -7,6 +7,7 @@ pub(super) use crate::acp::response_builder::{
     send_session_setup_notifications, session_meta, session_provider_selection,
     session_response_meta, should_refresh_inventory_for_session_init,
 };
+use crate::acp::session_hub::SessionHub;
 use crate::acp::tool_call_notifier::ToolCallNotifier;
 use crate::acp::{PermissionDecision, ACP_CURRENT_MODEL};
 use crate::agents::extension::{Envs, PLATFORM_EXTENSIONS};
@@ -287,6 +288,8 @@ pub struct AcpConnectionOptions {
     /// of the `cwd` the connecting client sends (see `AcpServerFactoryConfig`).
     pub session_cwd: Option<std::path::PathBuf>,
     pub live_voice: Arc<LiveVoiceService>,
+    /// One per server, shared by every connection so session updates fan out.
+    pub session_hub: Arc<SessionHub>,
 }
 
 /// What a `goose serve` process's services run with; one is shared by every connection.
@@ -315,6 +318,7 @@ static NEXT_CONNECTION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 pub struct AcpConnection {
     live_voice: Arc<LiveVoiceService>,
     closed_session_ids: Arc<Mutex<HashSet<String>>>,
+    session_hub: Arc<SessionHub>,
     services: Arc<StateMachineServices>,
     provider_factory: AcpProviderFactory,
     builtin_selection: AcpBuiltinSelection,
@@ -338,6 +342,7 @@ pub struct AcpConnection {
 
 impl Drop for AcpConnection {
     fn drop(&mut self) {
+        self.session_hub.remove_connection(self.connection_id);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let services = Arc::clone(&self.services);
             let connection_id = self.connection_id;
@@ -1017,6 +1022,7 @@ impl AcpConnection {
         Ok(Self {
             live_voice: options.live_voice,
             closed_session_ids: Arc::new(Mutex::new(HashSet::new())),
+            session_hub: options.session_hub,
             services,
             provider_factory: options.provider_factory,
             builtin_selection: options.builtin_selection,
@@ -1109,6 +1115,131 @@ impl AcpConnection {
         self.services
             .attach_session(session_id, self.connection_id, self.session_attachment(cx))
             .await;
+        self.subscribe_session(cx, session_id, true);
+    }
+
+    /// Register this connection to receive updates for SESSION_ID.
+    ///
+    /// When LIVE is false, updates are queued until the connection subscribes
+    /// again with LIVE true, so `session/load` can replay history first.
+    fn subscribe_session(&self, cx: &ConnectionTo<Client>, session_id: &str, live: bool) {
+        self.session_hub.subscribe(
+            session_id,
+            self.connection_id,
+            Arc::new(cx.clone()),
+            self.supports_goose_custom_notifications(),
+            live,
+        );
+    }
+
+    /// Send a standard session notification to CX and fan it out to other
+    /// connections observing the session.
+    fn send_session_notification(
+        &self,
+        cx: &ConnectionTo<Client>,
+        session_id: &SessionId,
+        update: SessionUpdate,
+    ) -> Result<(), agent_client_protocol::Error> {
+        let notification = SessionNotification::new(session_id.clone(), update);
+        self.session_hub.broadcast_standard(
+            session_id.0.as_ref(),
+            self.connection_id,
+            &notification,
+        );
+        cx.send_notification(notification)
+    }
+
+    /// Send a goose-specific notification to CX when it supports them, and fan
+    /// it out to every other connection that supports them.
+    fn send_goose_notification(
+        &self,
+        cx: &ConnectionTo<Client>,
+        notification: GooseSessionNotification,
+    ) -> Result<(), agent_client_protocol::Error> {
+        self.session_hub.broadcast_goose(
+            &notification.session_id,
+            self.connection_id,
+            &notification,
+        );
+        if self.supports_goose_custom_notifications() {
+            cx.send_notification(notification)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn send_active_run_update(
+        &self,
+        cx: &ConnectionTo<Client>,
+        session_id: &SessionId,
+        active_run_id: Option<&str>,
+    ) -> Result<(), agent_client_protocol::Error> {
+        self.send_session_notification(
+            cx,
+            session_id,
+            SessionUpdate::SessionInfoUpdate(
+                SessionInfoUpdate::new().meta(active_run_meta(active_run_id)),
+            ),
+        )
+    }
+
+    fn send_queued_steer_update(
+        &self,
+        cx: &ConnectionTo<Client>,
+        session_id: &SessionId,
+        message_id: &str,
+        run_id: &str,
+    ) -> Result<(), agent_client_protocol::Error> {
+        let mut goose = serde_json::Map::new();
+        goose.insert(
+            "queuedSteer".to_string(),
+            serde_json::json!({
+                "messageId": message_id,
+                "runId": run_id,
+            }),
+        );
+        let mut meta = serde_json::Map::new();
+        meta.insert("goose".to_string(), serde_json::Value::Object(goose));
+        self.send_session_notification(
+            cx,
+            session_id,
+            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().meta(meta)),
+        )
+    }
+
+    fn send_status_message_update(
+        &self,
+        cx: &ConnectionTo<Client>,
+        session_id: &SessionId,
+        notification: &SystemNotificationContent,
+    ) -> Result<(), agent_client_protocol::Error> {
+        if let Some(status) = status_message_from_system_notification(notification) {
+            self.send_goose_notification(
+                cx,
+                GooseSessionNotification {
+                    session_id: session_id.0.to_string(),
+                    update: GooseSessionUpdate::StatusMessage(StatusMessageUpdate { status }),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn send_progress_message_update(
+        &self,
+        cx: &ConnectionTo<Client>,
+        session_id: &SessionId,
+        message: String,
+    ) -> Result<(), agent_client_protocol::Error> {
+        self.send_goose_notification(
+            cx,
+            GooseSessionNotification {
+                session_id: session_id.0.to_string(),
+                update: GooseSessionUpdate::StatusMessage(StatusMessageUpdate {
+                    status: StatusMessage::Progress { message },
+                }),
+            },
+        )
     }
 
     async fn prepare_acp_session(
@@ -1362,7 +1493,7 @@ impl AcpConnection {
                     Role::User => SessionUpdate::UserMessageChunk(chunk),
                     Role::Assistant => SessionUpdate::AgentMessageChunk(chunk),
                 };
-                cx.send_notification(SessionNotification::new(session_id.clone(), update))?;
+                self.send_session_notification(cx, session_id, update)?;
             }
             MessageContent::ToolRequest(tool_request) => {
                 self.handle_tool_request(tool_request, message, session_id, cx)
@@ -1378,13 +1509,14 @@ impl AcpConnection {
                 .await?;
             }
             MessageContent::Thinking(thinking) => {
-                cx.send_notification(SessionNotification::new(
-                    session_id.clone(),
+                self.send_session_notification(
+                    cx,
+                    session_id,
                     SessionUpdate::AgentThoughtChunk(content_chunk_for_message(
                         message,
                         ContentBlock::Text(TextContent::new(thinking.thinking.clone())),
                     )),
-                ))?;
+                )?;
             }
             MessageContent::ActionRequired(action_required) => match &action_required.data {
                 ActionRequiredData::ToolConfirmation {
@@ -1450,25 +1582,21 @@ impl AcpConnection {
                     Role::User => SessionUpdate::UserMessageChunk(chunk),
                     Role::Assistant => SessionUpdate::AgentMessageChunk(chunk),
                 };
-                cx.send_notification(SessionNotification::new(session_id.clone(), update))?;
+                self.send_session_notification(cx, session_id, update)?;
             }
             MessageContent::SystemNotification(notification) => {
-                send_status_message_update(
-                    cx,
-                    self.supports_goose_custom_notifications(),
-                    session_id.0.as_ref(),
-                    notification,
-                )?;
+                self.send_status_message_update(cx, session_id, notification)?;
             }
             MessageContent::Error(error) => {
                 let chunk = content_chunk_for_message(
                     message,
                     ContentBlock::Text(TextContent::new(error.message.clone())),
                 );
-                cx.send_notification(SessionNotification::new(
-                    session_id.clone(),
+                self.send_session_notification(
+                    cx,
+                    session_id,
                     SessionUpdate::AgentMessageChunk(chunk),
-                ))?;
+                )?;
             }
             _ => {}
         }
@@ -1485,7 +1613,12 @@ impl AcpConnection {
             return;
         }
 
-        let tool_call_notifier = ToolCallNotifier::new(cx, session_id);
+        let tool_call_notifier = ToolCallNotifier::broadcast(
+            cx,
+            session_id,
+            Arc::clone(&self.session_hub),
+            self.connection_id,
+        );
         spawn_chain_summary_enrichment(
             &self.services,
             session_id,
@@ -1508,7 +1641,12 @@ impl AcpConnection {
             message,
             client_requests_label_enrichment,
         );
-        let tool_call_notifier = ToolCallNotifier::new(cx, session_id);
+        let tool_call_notifier = ToolCallNotifier::broadcast(
+            cx,
+            session_id,
+            Arc::clone(&self.session_hub),
+            self.connection_id,
+        );
         tool_call_notifier.send_initial(initial_tool_call)?;
 
         if !client_requests_label_enrichment {
@@ -1539,7 +1677,12 @@ impl AcpConnection {
 
         let update = ToolCallUpdate::new(ToolCallId::new(tool_response.id.clone()), fields)
             .meta(tool_response_meta(tool_response));
-        let tool_call_notifier = ToolCallNotifier::new(cx, session_id);
+        let tool_call_notifier = ToolCallNotifier::broadcast(
+            cx,
+            session_id,
+            Arc::clone(&self.session_hub),
+            self.connection_id,
+        );
         tool_call_notifier.send_update(update)?;
 
         Ok(())
@@ -1698,40 +1841,6 @@ fn credits_exhausted_prompt_error(
 
     agent_client_protocol::Error::new(-32603, notification.msg.clone())
         .data(serde_json::Value::Object(data))
-}
-
-fn send_status_message_update(
-    cx: &ConnectionTo<Client>,
-    supports_goose_custom_notifications: bool,
-    session_id: &str,
-    notification: &SystemNotificationContent,
-) -> Result<(), agent_client_protocol::Error> {
-    if let Some(status) = status_message_from_system_notification(notification) {
-        if supports_goose_custom_notifications {
-            cx.send_notification(GooseSessionNotification {
-                session_id: session_id.to_string(),
-                update: GooseSessionUpdate::StatusMessage(StatusMessageUpdate { status }),
-            })?;
-        }
-    }
-    Ok(())
-}
-
-fn send_progress_message_update(
-    cx: &ConnectionTo<Client>,
-    supports_goose_custom_notifications: bool,
-    session_id: &str,
-    message: String,
-) -> Result<(), agent_client_protocol::Error> {
-    if supports_goose_custom_notifications {
-        cx.send_notification(GooseSessionNotification {
-            session_id: session_id.to_string(),
-            update: GooseSessionUpdate::StatusMessage(StatusMessageUpdate {
-                status: StatusMessage::Progress { message },
-            }),
-        })?;
-    }
-    Ok(())
 }
 
 fn status_message_from_system_notification(
@@ -1948,42 +2057,6 @@ impl AcpConnection {
         Ok(active_run_id)
     }
 
-    fn send_active_run_update(
-        cx: &ConnectionTo<Client>,
-        session_id: &SessionId,
-        active_run_id: Option<&str>,
-    ) -> Result<(), agent_client_protocol::Error> {
-        cx.send_notification(SessionNotification::new(
-            session_id.clone(),
-            SessionUpdate::SessionInfoUpdate(
-                SessionInfoUpdate::new().meta(active_run_meta(active_run_id)),
-            ),
-        ))
-    }
-
-    fn send_queued_steer_update(
-        cx: &ConnectionTo<Client>,
-        session_id: &SessionId,
-        message_id: &str,
-        run_id: &str,
-    ) -> Result<(), agent_client_protocol::Error> {
-        let mut goose = serde_json::Map::new();
-        goose.insert(
-            "queuedSteer".to_string(),
-            serde_json::json!({
-                "messageId": message_id,
-                "runId": run_id,
-            }),
-        );
-        let mut meta = serde_json::Map::new();
-        meta.insert("goose".to_string(), serde_json::Value::Object(goose));
-
-        cx.send_notification(SessionNotification::new(
-            session_id.clone(),
-            SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().meta(meta)),
-        ))
-    }
-
     async fn send_local_inference_progress_update(
         &self,
         cx: &ConnectionTo<Client>,
@@ -2017,10 +2090,9 @@ impl AcpConnection {
             }
         }
 
-        send_progress_message_update(
+        self.send_progress_message_update(
             cx,
-            self.supports_goose_custom_notifications(),
-            acp_session_id.0.as_ref(),
+            acp_session_id,
             format!("Loading local model {model_name}..."),
         )
     }
@@ -2071,13 +2143,12 @@ impl AcpConnection {
             }
         };
         let updates = build_usage_updates(&session, &totals, context_limit);
-        if self.supports_goose_custom_notifications() {
-            cx.send_notification(updates.custom)?;
-        }
-        cx.send_notification(SessionNotification::new(
-            acp_session_id.clone(),
+        self.send_goose_notification(cx, updates.custom)?;
+        self.send_session_notification(
+            cx,
+            acp_session_id,
             SessionUpdate::UsageUpdate(updates.standard),
-        ))?;
+        )?;
 
         Ok(session)
     }
@@ -2156,19 +2227,25 @@ impl AcpConnection {
                     if let Some(update) =
                         tool_notifications::tool_notification_update(request_id, notification)
                     {
-                        let tool_call_notifier = ToolCallNotifier::new(cx, acp_session_id);
+                        let tool_call_notifier = ToolCallNotifier::broadcast(
+                            cx,
+                            acp_session_id,
+                            Arc::clone(&self.session_hub),
+                            self.connection_id,
+                        );
                         tool_call_notifier.send_update(update)?;
                     }
                 }
                 Ok(crate::agents::AgentEvent::MessageUsage { message_id, usage }) => {
-                    if self.supports_goose_custom_notifications() {
-                        cx.send_notification(GooseSessionNotification {
+                    self.send_goose_notification(
+                        cx,
+                        GooseSessionNotification {
                             session_id: session_id.to_string(),
                             update: GooseSessionUpdate::MessageUsage(message_usage_update(
                                 message_id, &usage,
                             )),
-                        })?;
-                    }
+                        },
+                    )?;
                 }
                 Ok(crate::agents::AgentEvent::Usage(_)) => {
                     output_limit.reset();
@@ -2204,8 +2281,9 @@ impl AcpConnection {
                             "Failed to send post-compaction usage update"
                         );
                     }
-                    if self.supports_goose_custom_notifications() {
-                        cx.send_notification(GooseSessionNotification {
+                    self.send_goose_notification(
+                        cx,
+                        GooseSessionNotification {
                             session_id: session_id.to_string(),
                             update: GooseSessionUpdate::StatusMessage(StatusMessageUpdate {
                                 status: StatusMessage::Notice {
@@ -2213,8 +2291,8 @@ impl AcpConnection {
                                         .to_string(),
                                 },
                             }),
-                        })?;
-                    }
+                        },
+                    )?;
                 }
                 Err(error) => {
                     return Err(agent_client_protocol::Error::internal_error()
@@ -2293,11 +2371,11 @@ impl AcpConnection {
 
         if cancel_token.is_cancelled() {
             self.clear_active_run(&session_id, &run_id).await;
-            Self::send_active_run_update(cx, &args.session_id, None)?;
+            self.send_active_run_update(cx, &args.session_id, None)?;
             return Ok(PromptResponse::new(StopReason::Cancelled));
         }
 
-        if let Err(error) = Self::send_active_run_update(cx, &args.session_id, Some(&run_id)) {
+        if let Err(error) = self.send_active_run_update(cx, &args.session_id, Some(&run_id)) {
             self.clear_active_run(&session_id, &run_id).await;
             return Err(error);
         }
@@ -2307,7 +2385,7 @@ impl AcpConnection {
             .await
         {
             self.clear_active_run(&session_id, &run_id).await;
-            let _ = Self::send_active_run_update(cx, &args.session_id, None);
+            let _ = self.send_active_run_update(cx, &args.session_id, None);
             return Err(error);
         }
 
@@ -2333,7 +2411,7 @@ impl AcpConnection {
             Ok(stream) => stream,
             Err(error) => {
                 self.clear_active_run(&session_id, &run_id).await;
-                let _ = Self::send_active_run_update(cx, &args.session_id, None);
+                let _ = self.send_active_run_update(cx, &args.session_id, None);
                 return Err(agent_client_protocol::Error::internal_error()
                     .data(format!("Error getting agent reply: {error}")));
             }
@@ -2344,7 +2422,7 @@ impl AcpConnection {
         let forward = opentelemetry::context::FutureExt::with_context(forward, trace_cx);
         let stream_result = forward.await;
         self.clear_active_run(&session_id, &run_id).await;
-        Self::send_active_run_update(cx, &args.session_id, None)?;
+        self.send_active_run_update(cx, &args.session_id, None)?;
         let usage_result = self
             .send_session_usage_updates(cx, &args.session_id, &session_id, &mut None)
             .await;
@@ -2389,7 +2467,7 @@ impl AcpConnection {
             .internal_err()?;
 
         if let Some(cx) = self.client_cx.get() {
-            let _ = Self::send_queued_steer_update(
+            let _ = self.send_queued_steer_update(
                 cx,
                 &SessionId::new(req.session_id.clone()),
                 &message_id,
@@ -2638,6 +2716,7 @@ impl AcpConnection {
             self.live_voice.stop_session_interaction(session_id).await;
         }
 
+        self.session_hub.remove_session(session_id);
         info!(session_id = %session_id, "ACP session closed");
         Ok(CloseSessionResponse::new())
     }
@@ -3703,6 +3782,7 @@ print(\"hello, world\")
             additional_source_roots: Vec::new(),
             session_cwd: None,
             live_voice,
+            session_hub: SessionHub::new(),
         })
         .await
         .unwrap();
@@ -3836,6 +3916,7 @@ print(\"hello, world\")
                 additional_source_roots: Vec::new(),
                 session_cwd: None,
                 live_voice,
+                session_hub: SessionHub::new(),
             })
             .await
             .unwrap(),
@@ -3975,6 +4056,7 @@ print(\"hello, world\")
                             additional_source_roots: Vec::new(),
                             session_cwd: None,
                             live_voice,
+                            session_hub: SessionHub::new(),
                         })
                         .await
                         .unwrap(),

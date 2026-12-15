@@ -6,6 +6,7 @@ mod provider;
 mod response_builder;
 pub mod server;
 pub mod server_factory;
+pub mod session_hub;
 pub(crate) mod tool_call_notifier;
 #[cfg(feature = "acp-http")]
 pub mod transport;

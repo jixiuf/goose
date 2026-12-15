@@ -100,6 +100,14 @@ impl AcpServerConnection {
     pub fn cx(&self) -> &ConnectionTo<Agent> {
         &self.cx
     }
+
+    /// Drains notifications received on this connection (all sessions).
+    #[allow(dead_code)]
+    pub fn take_session_notifications(
+        &self,
+    ) -> Vec<agent_client_protocol::schema::v1::SessionNotification> {
+        self.updates.lock().unwrap().drain(..).collect()
+    }
 }
 
 pub async fn assert_session_response_precedes_available_commands(

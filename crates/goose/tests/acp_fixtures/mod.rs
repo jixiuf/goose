@@ -377,6 +377,7 @@ pub struct TestAcpServer {
     provider_factory: AcpProviderFactory,
     builtins: Vec<String>,
     config_dir: PathBuf,
+    session_hub: Arc<goose::acp::session_hub::SessionHub>,
 }
 
 impl TestAcpServer {
@@ -404,6 +405,7 @@ impl TestAcpServer {
             additional_source_roots: Vec::new(),
             session_cwd: None,
             live_voice,
+            session_hub: Arc::clone(&self.session_hub),
         })
         .await
         .unwrap();
@@ -469,6 +471,7 @@ pub async fn start_test_acp_server(
         provider_factory,
         builtins: builtins.to_vec(),
         config_dir: data_root.to_path_buf(),
+        session_hub: goose::acp::session_hub::SessionHub::new(),
     }
 }
 

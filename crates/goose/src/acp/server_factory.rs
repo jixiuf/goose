@@ -2,6 +2,7 @@ use crate::acp::server::{
     acp_services_config, AcpBuiltinSelection, AcpConnection, AcpConnectionOptions,
     AcpProviderFactory, LiveVoiceService,
 };
+use crate::acp::session_hub::SessionHub;
 use crate::agents::GoosePlatform;
 use crate::agents::StateMachineServices;
 use crate::config::paths::Paths;
@@ -29,6 +30,7 @@ pub struct AcpServer {
     data_dir: std::path::PathBuf,
     services: OnceCell<Arc<StateMachineServices>>,
     live_voice: std::sync::OnceLock<Arc<LiveVoiceService>>,
+    session_hub: Arc<SessionHub>,
 }
 
 impl AcpServer {
@@ -39,6 +41,7 @@ impl AcpServer {
             data_dir,
             services: OnceCell::new(),
             live_voice: std::sync::OnceLock::new(),
+            session_hub: SessionHub::new(),
         }
     }
 
@@ -119,6 +122,7 @@ impl AcpServer {
             live_voice: Arc::clone(self.live_voice.get_or_init(|| {
                 Arc::new(LiveVoiceService::from_config(services.runtime.runs.clone()))
             })),
+            session_hub: Arc::clone(&self.session_hub),
             services,
         })
         .await?;
@@ -137,6 +141,7 @@ impl AcpServer {
             data_dir,
             services: OnceCell::new(),
             live_voice: std::sync::OnceLock::new(),
+            session_hub: SessionHub::new(),
         }
     }
 }
