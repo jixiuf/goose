@@ -1002,6 +1002,18 @@ enum Command {
         )]
         history: bool,
 
+        /// Attach to a live session through the local goose leader
+        #[arg(
+            long,
+            help = "Attach to a live session through the local goose leader",
+            requires = "resume"
+        )]
+        attach: bool,
+
+        /// Unix socket path of the local goose leader (with --attach)
+        #[arg(long = "leader-socket", value_name = "PATH")]
+        leader_socket: Option<String>,
+
         /// Additional system prompt to customize agent behavior
         #[arg(
             long = "system",
@@ -2933,23 +2945,38 @@ pub async fn cli() -> anyhow::Result<()> {
             fork,
             edit,
             history,
+            attach,
+            leader_socket,
             system,
             session_opts,
             extension_opts,
             model_opts,
         }) => {
-            handle_interactive_session(InteractiveSessionArgs {
-                identifier,
-                resume,
-                fork,
-                edit,
-                history,
-                system,
-                session_opts,
-                extension_opts,
-                model_opts,
-            })
-            .await
+            if attach {
+                crate::session::attach::run(crate::session::attach::AttachRequest {
+                    session_id: identifier
+                        .as_ref()
+                        .and_then(|identifier| identifier.session_id.clone()),
+                    session_name: identifier
+                        .as_ref()
+                        .and_then(|identifier| identifier.name.clone()),
+                    socket: leader_socket.map(std::path::PathBuf::from),
+                })
+                .await
+            } else {
+                handle_interactive_session(InteractiveSessionArgs {
+                    identifier,
+                    resume,
+                    fork,
+                    edit,
+                    history,
+                    system,
+                    session_opts,
+                    extension_opts,
+                    model_opts,
+                })
+                .await
+            }
         }
         Some(Command::Run {
             input_opts,

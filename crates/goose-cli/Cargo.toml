@@ -26,7 +26,7 @@ path = "src/bin/mcp_conformance_driver.rs"
 [dependencies]
 clap_mangen = { version = "0.3", default-features = false }
 goose = { path = "../goose", default-features = false }
-agent-client-protocol = { workspace = true, features = ["unstable"], optional = true }
+agent-client-protocol = { workspace = true, features = ["unstable"] }
 goose-mcp = { path = "../goose-mcp", default-features = false, optional = true }
 oi-kit-providers = { path = "../oi-kit-providers", default-features = false }
 goose-roaming = { path = "../goose-roaming", optional = true }
@@ -120,7 +120,7 @@ default = [
 ]
 legacy-charsets = ["goose/legacy-charsets"]
 online-model-meta = ["goose/online-model-meta"]
-roaming = ["dep:goose-roaming", "dep:qrcode", "dep:fs2", "dep:agent-client-protocol"]
+roaming = ["dep:goose-roaming", "dep:qrcode", "dep:fs2"]
 code-mode = ["goose/code-mode"]
 tree-sitter = ["goose/tree-sitter"]
 live-voice = ["goose/live-voice"]

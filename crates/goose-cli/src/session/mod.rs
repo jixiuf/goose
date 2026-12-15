@@ -1,3 +1,4 @@
+pub mod attach;
 mod builder;
 mod completion;
 pub mod editor;
