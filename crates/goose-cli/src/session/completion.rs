@@ -533,10 +533,7 @@ impl Hinter for GooseCompleter {
             HintStatus::MaybeExit => {
                 Some("Press Ctrl+C again to exit, or type new instructions to continue".to_string())
             }
-            HintStatus::Default => {
-                let newline_key = super::input::get_newline_key().to_ascii_uppercase();
-                Some(format!("Enter to send · Ctrl+{newline_key} newline"))
-            }
+            HintStatus::Default => None,
         }
     }
 }
