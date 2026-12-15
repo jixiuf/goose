@@ -860,6 +860,33 @@ enum Command {
 
         #[arg(long, help = "Enable scheduled recipe execution")]
         enable_scheduler: bool,
+
+        /// Connect to the local goose leader and proxy ACP over stdio
+        #[arg(long, help = "Proxy ACP through the local goose leader")]
+        leader: bool,
+
+        /// Unix socket path of the local goose leader
+        #[arg(long = "leader-socket", value_name = "PATH")]
+        leader_socket: Option<String>,
+    },
+
+    /// Run the local goose leader daemon (one process for every ACP client)
+    #[command(about = "Run the local goose leader daemon")]
+    Leader {
+        /// Unix socket path for the leader (defaults to the data dir)
+        #[arg(long, value_name = "PATH")]
+        socket: Option<String>,
+
+        #[arg(
+            long = "with-builtin",
+            value_name = "NAME",
+            help = "Add builtin extensions by name",
+            value_delimiter = ','
+        )]
+        builtins: Vec<String>,
+
+        #[arg(long, help = "Enable scheduled recipe execution")]
+        enable_scheduler: bool,
     },
 
     /// Share or connect to agents peer-to-peer over iroh
@@ -1318,6 +1345,7 @@ fn get_command_name(command: &Option<Command>) -> &'static str {
         #[cfg(feature = "bundled-mcp")]
         Some(Command::Mcp { .. }) => "mcp",
         Some(Command::Acp { .. }) => "acp",
+        Some(Command::Leader { .. }) => "leader",
         #[cfg(feature = "roaming")]
         Some(Command::Roam { .. }) => "roam",
         #[cfg(feature = "acp-http")]
@@ -2835,7 +2863,33 @@ pub async fn cli() -> anyhow::Result<()> {
         Some(Command::Acp {
             builtins,
             enable_scheduler,
-        }) => goose::acp::server::run(builtins, enable_scheduler).await,
+            leader,
+            leader_socket,
+        }) => {
+            if leader {
+                goose::acp::leader::run_proxy(
+                    leader_socket.map(std::path::PathBuf::from),
+                    builtins,
+                    enable_scheduler,
+                    true,
+                )
+                .await
+            } else {
+                goose::acp::server::run(builtins, enable_scheduler).await
+            }
+        }
+        Some(Command::Leader {
+            socket,
+            builtins,
+            enable_scheduler,
+        }) => {
+            goose::acp::leader::run_leader(
+                socket.map(std::path::PathBuf::from),
+                builtins,
+                enable_scheduler,
+            )
+            .await
+        }
         #[cfg(feature = "roaming")]
         Some(Command::Roam { command }) => handle_roam_command(command).await,
         #[cfg(feature = "acp-http")]

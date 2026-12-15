@@ -1,5 +1,6 @@
 mod common;
 mod handoff;
+pub mod leader;
 #[cfg(feature = "acp-http")]
 mod mcp_app_proxy;
 mod provider;
